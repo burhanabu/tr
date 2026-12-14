@@ -1,0 +1,157 @@
+name: Build Staff APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Prepare Android SDK
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_DIR" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Arrange app structure if files are at root
+        run: |
+          mkdir -p app/src/main/java/com/officehelp/staff
+          mkdir -p app/src/main/res/layout
+          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/xml
+
+          for file_name in DeviceIdentity.java MainActivity.java MqttClientHelper.java RemoteAccessibilityService.java ScreenCaptureService.java; do
+            if [ -f "$file_name" ] && [ ! -f "app/src/main/java/com/officehelp/staff/$file_name" ]; then
+              mv "$file_name" "app/src/main/java/com/officehelp/staff/$file_name"
+            fi
+          done
+
+          if [ -f "activity_main.xml" ] && [ ! -f "app/src/main/res/layout/activity_main.xml" ]; then
+            mv "activity_main.xml" "app/src/main/res/layout/activity_main.xml"
+          fi
+
+          if [ -f "strings.xml" ] && [ ! -f "app/src/main/res/values/strings.xml" ]; then
+            mv "strings.xml" "app/src/main/res/values/strings.xml"
+          fi
+
+          if [ -f "accessibility_service_config.xml" ] && [ ! -f "app/src/main/res/xml/accessibility_service_config.xml" ]; then
+            mv "accessibility_service_config.xml" "app/src/main/res/xml/accessibility_service_config.xml"
+          fi
+
+          if [ -f "proguard-rules.pro" ] && [ ! -f "app/proguard-rules.pro" ]; then
+            mv "proguard-rules.pro" "app/proguard-rules.pro"
+          fi
+
+          if [ ! -f "app/src/main/AndroidManifest.xml" ]; then
+            cat <<'EOF' > app/src/main/AndroidManifest.xml
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@android:drawable/sym_def_app_icon"
+        android:label="@string/app_name"
+        android:theme="@android:style/Theme.Material.Light">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".RemoteAccessibilityService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <service
+            android:name=".ScreenCaptureService"
+            android:exported="false" />
+
+    </application>
+</manifest>
+EOF
+          fi
+
+          if [ ! -f "app/build.gradle" ]; then
+            cat <<'EOF' > app/build.gradle
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.officehelp.staff'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.officehelp.staff"
+        minSdk 24
+        targetSdk 34
+        versionCode 13
+        versionName "13.0"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            signingConfig signingConfigs.debug
+        }
+        debug {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    implementation 'org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5'
+}
+EOF
+          fi
+
+      - name: Build APKs
+        run: gradle assembleDebug assembleRelease --no-daemon
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v7
+        with:
+          name: staff-app-apks
+          path: app/build/outputs/apk/*/*.apk
+          if-no-files-found: error
